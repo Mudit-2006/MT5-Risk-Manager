@@ -1,0 +1,16 @@
+name: Portable checks
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Test calculations and synthetic broker behavior
+        run: python3 tests/check.py
+      - name: Verify documentation and source package
+        run: python3 tests/package.py

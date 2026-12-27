@@ -1,0 +1,205 @@
+// Compile the production MQL functions as C++ with a small synthetic broker.
+// No network, terminal, time zone, or account dependencies.
+#include <string>
+#include <vector>
+#include <ctime>
+using std::string;
+using datetime=long;
+using ulong=unsigned long;
+using ENUM_ORDER_TYPE=int;
+#define MathCeil std::ceil
+#define ZeroMemory(x) ((x)=Ledger{})
+enum { SYMBOL_TRADE_TICK_SIZE, SYMBOL_POINT, SYMBOL_VOLUME_LIMIT, SYMBOL_VOLUME_MIN,
+       SYMBOL_VOLUME_MAX, SYMBOL_VOLUME_STEP, SYMBOL_TRADE_STOPS_LEVEL, SYMBOL_TRADE_MODE,
+       SYMBOL_ORDER_MODE,SYMBOL_TRADE_MODE_FULL,SYMBOL_TRADE_MODE_LONGONLY,SYMBOL_TRADE_MODE_SHORTONLY,
+       ORDER_TYPE_BUY,ORDER_TYPE_SELL,DEAL_TYPE_BUY,DEAL_TYPE_SELL,DEAL_TYPE_BALANCE,DEAL_TYPE_CREDIT,
+       DEAL_TYPE_BONUS,DEAL_TYPE_COMMISSION,DEAL_TYPE_COMMISSION_DAILY,DEAL_TYPE_COMMISSION_MONTHLY,
+       DEAL_TYPE_CHARGE,DEAL_ENTRY_IN,DEAL_ENTRY_OUT,DEAL_ENTRY_INOUT,DEAL_ENTRY_OUT_BY,
+       DEAL_TYPE,DEAL_ENTRY,DEAL_TIME,DEAL_PROFIT,DEAL_COMMISSION,DEAL_SWAP,DEAL_FEE,
+       ORDER_TYPE_BUY_LIMIT,ORDER_TYPE_BUY_STOP,ORDER_TYPE_BUY_STOP_LIMIT,
+       ORDER_TYPE_SELL_LIMIT,ORDER_TYPE_SELL_STOP,ORDER_TYPE_SELL_STOP_LIMIT,
+       POSITION_TYPE_BUY,POSITION_TYPE_SELL,POSITION_SYMBOL,POSITION_TYPE,POSITION_VOLUME,
+       POSITION_PROFIT,POSITION_SL,ORDER_SYMBOL,ORDER_TYPE,ORDER_VOLUME_CURRENT};
+enum {SYMBOL_ORDER_SL=1,SYMBOL_ORDER_TP=2,SYMBOL_ORDER_MARKET=4};
+struct MqlTick {double bid,ask; long time;};
+struct MqlDateTime {int hour,min,sec,day_of_week,day;};
+bool TimeToStruct(long stamp,MqlDateTime &d) {
+    std::time_t t=stamp;
+    auto p=std::gmtime(&t);
+    if(!p) return false;
+    d={p->tm_hour,p->tm_min,p->tm_sec,p->tm_wday,p->tm_mday};return true;
+}
+struct Spec {
+    double point=.01, tick=.01, low=.01, high=100, step=.01, limit=0;
+    double contract=100, conversion=1, leverage=100;
+    long stops=0, mode=SYMBOL_TRADE_MODE_FULL, flags=7;
+    bool margin=true, inflate=false;
+};
+Spec spec;
+string _Symbol="XAUUSD.m";
+int _Digits=2;
+double SymbolInfoDouble(string,int key) {
+    switch(key) {
+        case SYMBOL_POINT:return spec.point;
+        case SYMBOL_TRADE_TICK_SIZE:return spec.tick;
+        case SYMBOL_VOLUME_MIN:return spec.low;
+        case SYMBOL_VOLUME_MAX:return spec.high;
+        case SYMBOL_VOLUME_STEP:return spec.step;
+        default:return 0;
+    }
+}
+bool SymbolInfoDouble(string,int key,double &value) {
+    value=spec.limit; return key==SYMBOL_VOLUME_LIMIT;
+}
+bool SymbolInfoInteger(string,int key,long &value) {
+    value=key==SYMBOL_TRADE_STOPS_LEVEL ? spec.stops :
+          key==SYMBOL_TRADE_MODE ? spec.mode : spec.flags;
+    return true;
+}
+bool OrderCalcProfit(int side,string,double v,double from,double to,double &out) {
+    out=(side==ORDER_TYPE_BUY ? 1 : -1)*(to-from)*v*spec.contract*spec.conversion;
+    if(spec.inflate && v>spec.low)out*=2;
+    return spec.conversion>0;
+}
+bool OrderCalcMargin(int,string,double v,double from,double &out) {
+    out=from*spec.contract*v*spec.conversion/spec.leverage;
+    return spec.margin;
+}
+struct Deal {long kind,entry,stamp;double net,commission,swap,fee;};
+std::vector<Deal> deals;
+bool historyOK=true, propertyOK=true;
+bool HistorySelect(long,long long) {return historyOK;}
+int HistoryDealsTotal(){return (int)deals.size();}
+ulong HistoryDealGetTicket(int i){return i+1;}
+bool HistoryDealGetInteger(ulong ticket,int key,long &value){
+    auto d=deals.at(ticket-1);
+    value=key==DEAL_TYPE?d.kind:key==DEAL_ENTRY?d.entry:d.stamp;return true;
+}
+bool HistoryDealGetDouble(ulong ticket,int key,double &value){
+    auto d=deals.at(ticket-1);
+    value=key==DEAL_PROFIT?d.net:key==DEAL_COMMISSION?d.commission:key==DEAL_SWAP?d.swap:d.fee;
+    return propertyOK;
+}
+struct Leg {string symbol;long side;double lots,stop;};
+std::vector<Leg> openLegs,pendingLegs;
+int leg;
+int PositionsTotal(){return openLegs.size();}
+int OrdersTotal(){return pendingLegs.size();}
+ulong PositionGetTicket(int index){leg=index;return index+1;}
+ulong OrderGetTicket(int index){leg=index;return index+1;}
+bool PositionGetString(int,string &v){v=openLegs[leg].symbol;return true;}
+bool OrderGetString(int,string &v){v=pendingLegs[leg].symbol;return true;}
+bool PositionGetInteger(int,long &v){v=openLegs[leg].side;return true;}
+bool OrderGetInteger(int,long &v){v=pendingLegs[leg].side;return true;}
+bool PositionGetDouble(int key,double &v){
+   v=key==POSITION_SL?openLegs[leg].stop:key==POSITION_VOLUME?openLegs[leg].lots:0;return propertyOK;
+}
+bool OrderGetDouble(int,double &v){v=pendingLegs[leg].lots;return propertyOK;}
+template<class T> int ArrayResize(std::vector<T> &v,int n,int){v.resize(n);return n;}
+// EA_FUNCTIONS
+int count=0;
+#define CHECK(x) do{++count;if(!(x)){std::cerr<<"Failure at "<<__LINE__<<" "<<#x<<"\n";return 1;}}while(0)
+bool nearValue(double a,double b){return std::abs(a-b)<1e-7;}
+int main(){
+    MqlTick q={2399.80,2400,200};
+    PlanInputs p={true,true,true,.5,2395,2410,0,0};
+    PlanResult r={};
+    double funds=10000,freeCash=5000,usedVolume=0;
+    auto run=[&](){return CalculatePlan(p,q,funds,freeCash,usedVolume,r);};
+    CHECK(run()==SizeOK && r.lots==.10 && r.loss==50 && r.multiple==2 && r.margin==240);
+    p.cost=7;
+    CHECK(run()==SizeOK && r.lots==.09 && nearValue(r.reward,89.37) && nearValue(r.loss,45.63));
+    p.target=0;p.ratio=2;
+    CHECK(run()==SizeOK && nearValue(r.target,2410.21) && r.multiple>=2-1e-9);
+    p.cost=1e24;funds=1e26;
+    CHECK(run()==InvalidTP);
+    p.cost=7;funds=10000;
+    p.ratio=.1;spec.stops=200;
+    CHECK(run()==SizeOK && nearValue(r.target,2401.8));
+    p.ratio=2;spec.stops=0;
+    p.buy=false;p.stop=2405;
+    CHECK(run()==SizeOK && r.target<q.bid && r.multiple>=2-1e-9);
+    p.target=2450;CHECK(run()==InvalidTP);
+    p.target=2390;p.stop=2399;CHECK(run()==InvalidStop);
+    p.stop=2405;spec.stops=600;CHECK(run()==InvalidStop);
+    p.stop=2410;p.target=2398;CHECK(run()==InvalidTP);
+    spec.stops=0;p.target=2390.005;CHECK(run()==InvalidTP);
+    p.target=0;p.ratio=-1;CHECK(run()==InvalidTP);
+    p.ratio=0;p.cost=-1;CHECK(run()==InvalidRisk);
+    p.cost=0;spec.mode=SYMBOL_TRADE_MODE_LONGONLY;CHECK(run()==Restricted);
+    spec.mode=SYMBOL_TRADE_MODE_FULL;spec.flags=4;CHECK(run()==Restricted);
+    spec.flags=7;spec.conversion=0;CHECK(run()==BrokerData);
+    spec.conversion=1;spec.inflate=true;CHECK(run()==OverBudget);
+    spec.inflate=false;spec.margin=false;CHECK(run()==MarginFailed);
+    spec.margin=true;freeCash=1;CHECK(run()==MarginFailed);
+    freeCash=NAN;CHECK(run()==MarginFailed);
+    freeCash=5000;p.amount=0;CHECK(run()==InvalidRisk);
+    p.amount=101;CHECK(run()==InvalidRisk);
+    p.percent=false;p.amount=50;funds=25;CHECK(run()==InvalidRisk);
+    funds=1500;CHECK(run()==SizeOK && r.budget==50);
+    p.amount=.2;CHECK(run()==TooSmall);
+    p.amount=500;spec.limit=.30;usedVolume=.27;CHECK(run()==SizeOK && r.lots==.03);
+    usedVolume=.3;CHECK(run()==TooSmall);
+    spec=Spec{};usedVolume=0;
+    p={true,true,true,1,1.08020,1.09220,0,0}; q={1.0841,1.0842,200};
+    _Symbol="EURUSD";_Digits=5;spec.contract=100000;spec.point=spec.tick=.00001;funds=10000;
+    CHECK(run()==SizeOK && r.loss<=100 && (r.lots==.24 || r.lots==.25));
+    funds=10001;CHECK(run()==SizeOK && nearValue(r.loss,100) && r.lots==.25);
+    _Symbol="GBPUSD.raw";spec.conversion=.80;funds=8100;
+    CHECK(run()==SizeOK && nearValue(r.loss,80) && r.lots==.25);
+    spec.leverage=2;CHECK(run()==MarginFailed);
+    spec.leverage=200;CHECK(run()==SizeOK && nearValue(r.margin,108.42));
+    _Symbol="USDJPY";_Digits=3;spec.point=spec.tick=.001;spec.conversion=1.0/150;
+    q={149.995,150,200};p.stop=149.5;p.target=151;funds=10100;
+    CHECK(run()==SizeOK && r.lots==.30 && nearValue(r.loss,100));
+    spec.conversion=1;funds=1000000;freeCash=50000;CHECK(run()==SizeOK && r.lots==.2);
+    _Symbol="INDEX";spec.contract=2;spec.low=spec.step=.25;spec.tick=.5;spec.point=.1;
+    spec.high=1.5;q={12999.5,13000,200};p.stop=12990;p.target=13020;funds=5000;
+    CHECK(run()==SizeOK && r.lots==1.5 && r.loss==30);
+    spec.step=0;CHECK(run()==BrokerData);
+    CHECK(FreshTick(q,.1,260,60) && !FreshTick(q,.1,261,60));
+    CHECK(!FreshTick(q,.1,139,60) && !FreshTick(q,0,200,60));
+    q.bid=14000;CHECK(!FreshTick(q,.1,200,60));
+    CHECK(InSession(82800,3600,100,true) && !InSession(82800,3600,3600,true));
+    CHECK(InSession(0,0,86399,false) && !InSession(0,0,0,true));
+    bool flag=false;
+    CHECK(ThresholdCrossed(true,5,5,flag) && !ThresholdCrossed(true,6,5,flag));
+    CHECK(!ThresholdCrossed(false,0,5,flag) && !ThresholdCrossed(true,6,5,flag));
+    CHECK(!ThresholdCrossed(true,1,5,flag) && ThresholdCrossed(true,5,5,flag));
+    Watermark w={};
+    CHECK(!Observe(w,0,0) && Observe(w,10000,10000));
+    CHECK(Observe(w,9700,10000) && w.worst==3);
+    CHECK(Observe(w,19400,19700) && w.high==20000);
+    CHECK(Observe(w,9700,10000) && w.high==10000);
+    CHECK(Observe(w,10100,10000) && w.high==10100 && w.worst==3);
+    CHECK(Observe(w,-100,10000) && w.worst>100);
+    CHECK(!Observe(w,NAN,10000));
+    Ledger book={};
+    const long monday=1704067200L; // 2024-01-01
+    CHECK(!ReadLedger(monday,book));
+    deals={{DEAL_TYPE_BALANCE,0,monday-100,10000,0,0,0},
+           {DEAL_TYPE_SELL,DEAL_ENTRY_OUT,monday-1,-20,0,0,0},
+           {DEAL_TYPE_BALANCE,0,monday,-100,0,0,0},
+           {DEAL_TYPE_BUY,DEAL_ENTRY_IN,monday,0,-2,0,0},
+           {DEAL_TYPE_SELL,DEAL_ENTRY_INOUT,monday+1,110,-5,-4,-1},
+           {DEAL_TYPE_BUY,DEAL_ENTRY_OUT_BY,monday+2,-49,-1,0,0},
+           {DEAL_TYPE_COMMISSION_DAILY,0,monday+3,-2,0,0,0}};
+    CHECK(ReadLedger(monday+4,book) && book.day==monday && book.week==monday && book.month==monday);
+    CHECK(book.period[0].net==46 && book.period[3].net==26 && book.flow==9900);
+    CHECK(ProfitFactor(book.period[0])==2 && WinRate(book.period[0])==50 && Payoff(book.period[0])==2);
+    CHECK(book.period[0].streak==1 && book.period[3].exits==3);
+    CHECK(ReadLedger(monday+86400,book) && book.period[0].net==0 && book.period[1].net==46);
+    CHECK(WinRate(book.period[0])<0 && ProfitFactor(book.period[0])<0 && Payoff(book.period[0])<0);
+    historyOK=false;CHECK(!ReadLedger(monday+4,book));historyOK=true;
+    propertyOK=false;CHECK(!ReadLedger(monday+4,book));propertyOK=true;
+    Exposure e={};
+    openLegs={{_Symbol,POSITION_TYPE_BUY,.1,1}};
+    pendingLegs={{_Symbol,ORDER_TYPE_BUY_STOP_LIMIT,.2,0}};
+    CHECK(ReadExposure(e) && e.count==1 && nearValue(e.longUsed,.3));
+    openLegs.push_back({_Symbol,POSITION_TYPE_SELL,.5,0});
+    openLegs.push_back({"OTHER",POSITION_TYPE_BUY,7,0});
+    pendingLegs.push_back({_Symbol,ORDER_TYPE_SELL_LIMIT,.1,0});
+    CHECK(ReadExposure(e) && e.count==3 && e.unprotected==2 && nearValue(e.shortUsed,.6) && nearValue(e.longUsed,.3));
+    propertyOK=false; CHECK(!ReadExposure(e));
+    std::cout<<"Passed "<<count<<" synthetic broker and accounting checks\n";
+}
